@@ -1,8 +1,10 @@
-"""Entrypoint: wire up storage, snapshot, DNS server, and web UI.
+"""Entrypoint: wire up storage, snapshot, health prober, DNS server, web UI.
 
 Run:  python -m app.main
 Env:  ZONE_DB (default ./data/zone.db), DNS_BIND (0.0.0.0), DNS_PORT (5353),
-      WEB_HOST (0.0.0.0), WEB_PORT (8000), REFRESH_INTERVAL (2.0 seconds)
+      WEB_HOST (0.0.0.0), WEB_PORT (8000), REFRESH_INTERVAL (2.0 seconds),
+      PROBE_INTERVAL (2.0s), PROBE_TIMEOUT (1.0s), PROBE_FAIL_THRESHOLD (2),
+      DEMO_TARGET_PORT (defaults to WEB_PORT)
 """
 
 import os
@@ -14,6 +16,7 @@ import uvicorn
 
 from .deps import runtime
 from .dns_server import start_dns_server
+from .health import HealthMonitor
 from .store import Store
 from .zone import snapshot_from_rows
 
@@ -30,6 +33,9 @@ def load_current_into_holder():
     runtime.holder.set(
         snapshot_from_rows(current["id"], current["created_at"], current["rows"])
     )
+    # a freshly loaded version starts with unconfirmed health state
+    if runtime.health is not None:
+        runtime.health.on_snapshot_swapped()
     log(f"loaded current version v{current['id']} "
         f"({len(current['rows'])} records) from database")
 
@@ -66,10 +72,24 @@ def main():
     runtime.store.init()
     runtime.dns_query_host = os.environ.get("DNS_QUERY_HOST", "127.0.0.1")
     runtime.dns_query_port = dns_port
+    runtime.demo_port = int(os.environ.get("DEMO_TARGET_PORT", str(web_port)))
+
+    # background HTTP /health probers; never on the UDP query path
+    runtime.health = HealthMonitor(
+        runtime.store,
+        runtime.holder,
+        interval=float(os.environ.get("PROBE_INTERVAL", "2.0")),
+        timeout=float(os.environ.get("PROBE_TIMEOUT", "1.0")),
+        fail_threshold=int(os.environ.get("PROBE_FAIL_THRESHOLD", "2")),
+        initial_delay=float(os.environ.get("PROBE_INITIAL_DELAY", "0.0")),
+    )
+    runtime.health.start()
 
     load_current_into_holder()  # restart: resume exactly the committed version
+    # health state is deliberately empty after restart: re-confirm from scratch
 
-    start_dns_server(runtime.holder.get, dns_bind, dns_port)
+    start_dns_server(runtime.holder.get, dns_bind, dns_port,
+                     health_fn=runtime.health.is_healthy)
     log(f"authoritative UDP DNS for svc.test. on {dns_bind}:{dns_port}")
 
     threading.Thread(target=refresh_loop, daemon=True).start()

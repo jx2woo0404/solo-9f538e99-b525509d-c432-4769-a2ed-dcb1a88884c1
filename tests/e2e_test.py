@@ -86,6 +86,11 @@ def start_app(dbpath):
         WEB_HOST="127.0.0.1",
         WEB_PORT="18000",
         REFRESH_INTERVAL="0.5",
+        PROBE_INTERVAL="0.3",
+        PROBE_TIMEOUT="0.5",
+        PROBE_FAIL_THRESHOLD="2",
+        PROBE_INITIAL_DELAY="2.0",
+        DEMO_TARGET_PORT="18000",
     )
     proc = subprocess.Popen(
         [sys.executable, "-m", "app.main"],
@@ -149,6 +154,265 @@ def test_validation():
 
 
 # ------------------------------------------------------------------ e2e flow
+# ------------------------------------------------------- health probe flow
+import http.server
+import socketserver
+
+
+class HealthHandler(http.server.BaseHTTPRequestHandler):
+    """Switchable test target: GET /health -> 200 when up else 503."""
+    up = True
+
+    def do_GET(self):
+        self.send_response(200 if HealthHandler.up else 503)
+        self.end_headers()
+        self.wfile.write(b"ok" if HealthHandler.up else b"fail")
+
+    def log_message(self, *args):
+        pass
+
+
+def start_http_target():
+    srv = socketserver.TCPServer(("127.0.0.1", 0), HealthHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, port
+
+
+def wait_probe_state(name, ip, expected, timeout=12):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        rows = httpx.get(WEB + "/api/probes", timeout=5).json()["probes"]
+        for row in rows:
+            if row["name"] == name and row["ip"] == ip:
+                last = row["state"]
+                if row["state"] == expected:
+                    return True
+        time.sleep(0.2)
+    raise AssertionError(f"probe {name} {ip} never reached {expected}; last={last}")
+
+
+def a_answers(name):
+    resp = dns_query(name, "A")
+    rc = dnslib.RCODE[resp.header.rcode]
+    ips = sorted(str(rr.rdata) for rr in resp.rr if dnslib.QTYPE[rr.rtype] == "A")
+    cn = [str(rr.rdata) for rr in resp.rr if dnslib.QTYPE[rr.rtype] == "CNAME"]
+    return rc, ips, cn, resp
+
+
+def test_health_probes(db):
+    srv1, port1 = start_http_target()
+    srv2, port2 = start_http_target()
+    dead_srv, dead_port = start_http_target()
+    dead_srv.shutdown()  # closed port: connection refused, stays unhealthy
+
+    proc = start_app(db)
+    try:
+        web_port = 18000  # WEB_PORT used by start_app; demo target lives there too
+        demo_port = 18000
+        HealthHandler.up = True
+
+        # H1. name with two A addresses: one probed/healthy target, one dead
+        zone = (
+            f"web A 127.0.0.1 30\nweb A 127.0.0.2 30\n"
+            f"api CNAME web\n"
+            f"plain A 10.1.1.1 30\n"
+        )
+        r = publish(zone, note="health v1")
+        check("health: publish multi-A version -> 303", r.status_code == 303, r.text[:120])
+
+        # unprobed name behaves exactly as before
+        rc, ips, _, _ = a_answers("plain.svc.test.")
+        check("health: unconfigured name served as before", rc == "NOERROR" and ips == ["10.1.1.1"])
+
+        # configure probes for both A addresses
+        for ip, port in (("127.0.0.1", port1), ("127.0.0.2", dead_port)):
+            r = httpx.post(WEB + "/probes",
+                           data={"name": "web.svc.test.", "ip": ip, "port": str(port)},
+                           timeout=5, follow_redirects=False)
+            check(f"health: set probe {ip}:{port} -> 303", r.status_code == 303,
+                  f"got {r.status_code} {r.text[:120]}")
+
+        # right after configuring, health is not confirmed yet -> addresses filtered
+        rc, ips, _, _ = a_answers("web.svc.test.")
+        check("health: unconfirmed addresses filtered -> SERVFAIL no A",
+              rc == "SERVFAIL" and ips == [], f"{rc} {ips}")
+
+        # validation: probe must target an existing A address / valid port
+        r = httpx.post(WEB + "/probes",
+                       data={"name": "ghost.svc.test.", "ip": "1.2.3.4", "port": "80"},
+                       timeout=5)
+        check("health: probe on unknown name -> 400", r.status_code == 400)
+        r = httpx.post(WEB + "/probes",
+                       data={"name": "web.svc.test.", "ip": "127.0.0.1", "port": "0"},
+                       timeout=5)
+        check("health: bad port -> 400", r.status_code == 400)
+
+        # H2. background probes confirm the live target; dead one stays down
+        wait_probe_state("web.svc.test.", "127.0.0.1", "healthy")
+        wait_probe_state("web.svc.test.", "127.0.0.2", "unhealthy")
+
+        rc, ips, _, _ = a_answers("web.svc.test.")
+        check("health: new queries return only healthy A",
+              rc == "NOERROR" and ips == ["127.0.0.1"], f"{rc} {ips}")
+
+        # H3. filtering also applies through a CNAME chain
+        rc, ips, cn, _ = a_answers("api.svc.test.")
+        check("health: CNAME target filtered to healthy A",
+              rc == "NOERROR" and ips == ["127.0.0.1"]
+              and cn == ["web.svc.test."], f"{rc} {ips} {cn}")
+
+        # H4. kill the last healthy target -> SERVFAIL without any address
+        HealthHandler.up = False
+        wait_probe_state("web.svc.test.", "127.0.0.1", "unhealthy")
+        rc, ips, cn, _ = a_answers("web.svc.test.")
+        check("health: all probed A down -> SERVFAIL with no address",
+              rc == "SERVFAIL" and ips == [], f"{rc} {ips}")
+        rc, ips, cn, _ = a_answers("api.svc.test.")
+        check("health: all down via CNAME -> SERVFAIL, chain kept, no A",
+              rc == "SERVFAIL" and ips == [] and cn == ["web.svc.test."],
+              f"{rc} {ips} {cn}")
+
+        # probes never block UDP: answers stay fast while targets are failing
+        t0 = time.time()
+        for _ in range(20):
+            dns_query("web.svc.test.", "A")
+        elapsed = time.time() - t0
+        check("health: UDP queries stay non-blocking during failures",
+              elapsed < 3.0, f"{elapsed:.2f}s for 20 queries")
+
+        # target recovers: one successful probe re-confirms health
+        HealthHandler.up = True
+        wait_probe_state("web.svc.test.", "127.0.0.1", "healthy")
+        rc, ips, _, _ = a_answers("web.svc.test.")
+        check("health: recovery re-confirmed and served",
+              rc == "NOERROR" and ips == ["127.0.0.1"], f"{rc} {ips}")
+
+        # H5. republish with same name+IP: old success must not carry over
+        time.sleep(0.6)  # let the scheduler park on its wait before gating
+        httpx.post(WEB + "/api/probes/gate", params={"blocked": True}, timeout=5)
+        time.sleep(0.4)  # scheduler now blocked: no cycle can run until release
+        r = publish(zone, note="health v2 republish")
+        check("health: republish -> 303", r.status_code == 303)
+        rc, ips, _, _ = a_answers("web.svc.test.")
+        check("health: same name+IP in new version starts unconfirmed",
+              rc == "SERVFAIL" and ips == [], f"{rc} {ips}")
+        httpx.post(WEB + "/api/probes/gate", params={"blocked": False}, timeout=5)
+        wait_probe_state("web.svc.test.", "127.0.0.1", "healthy")
+        rc, ips, _, _ = a_answers("web.svc.test.")
+        check("health: new version re-confirms healthy A",
+              rc == "NOERROR" and ips == ["127.0.0.1"], f"{rc} {ips}")
+
+        # H6. port change: old result invalidated, must re-confirm against new port
+        httpx.post(WEB + "/api/probes/gate", params={"blocked": True}, timeout=5)
+        r = httpx.post(WEB + "/probes",
+                       data={"name": "web.svc.test.", "ip": "127.0.0.1",
+                             "port": str(port2)},
+                       timeout=5, follow_redirects=False)
+        check("health: port change -> 303", r.status_code == 303)
+        rc, ips, _, _ = a_answers("web.svc.test.")
+        check("health: after port change address unconfirmed until reprobe",
+              rc == "SERVFAIL" and ips == [], f"{rc} {ips}")
+        httpx.post(WEB + "/api/probes/gate", params={"blocked": False}, timeout=5)
+        wait_probe_state("web.svc.test.", "127.0.0.1", "healthy")
+        rc, ips, _, _ = a_answers("web.svc.test.")
+        check("health: re-confirmed on new port", rc == "NOERROR" and ips == ["127.0.0.1"])
+
+        # H7. probe config write failure keeps old config and old answers
+        cfg_before = httpx.get(WEB + "/api/probes", timeout=5).json()
+        current_before = httpx.get(WEB + "/api/current", timeout=5).json()
+        os.rename(db, db + ".real")
+        os.mkdir(db)
+        try:
+            r = httpx.post(WEB + "/probes",
+                           data={"name": "web.svc.test.", "ip": "127.0.0.1",
+                                 "port": str(port1)},
+                           timeout=10)
+            check("health: config write failure -> 500", r.status_code == 500,
+                  f"got {r.status_code}")
+            check("health: failure page says old config kept",
+                  "原配置" in r.text)
+        finally:
+            os.rmdir(db)
+            os.rename(db + ".real", db)
+        time.sleep(1.2)  # refresh loop reconciles the restored DB
+        cfg_after = httpx.get(WEB + "/api/probes", timeout=5).json()
+        check("health: old probe config retained after failed write",
+              cfg_after == cfg_before, f"{cfg_before} != {cfg_after}")
+        check("health: current version unchanged after failed config write",
+              httpx.get(WEB + "/api/current", timeout=5).json()["version"]
+              == current_before["version"])
+        rc, ips, _, _ = a_answers("web.svc.test.")
+        check("health: DNS answers unchanged after failed config write",
+              rc == "NOERROR" and ips == ["127.0.0.1"], f"{rc} {ips}")
+
+        # clearing a probe restores original behaviour for that address
+        r = httpx.post(WEB + "/probes/clear",
+                       data={"name": "web.svc.test.", "ip": "127.0.0.2"},
+                       timeout=5, follow_redirects=False)
+        check("health: clear probe -> 303", r.status_code == 303)
+        time.sleep(0.5)
+        rc, ips, _, _ = a_answers("web.svc.test.")
+        check("health: cleared address served again (unconfigured as before)",
+              rc == "NOERROR" and ips == ["127.0.0.1", "127.0.0.2"], f"{rc} {ips}")
+
+        # H8. local example target: /health toggle + one-click demo setup
+        httpx.post(WEB + "/api/probes/gate", params={"blocked": False}, timeout=5)
+        r = httpx.get(WEB + "/health", timeout=5)
+        check("demo: /health returns 200 while healthy", r.status_code == 200)
+        r = httpx.post(WEB + "/demo/toggle", timeout=5, follow_redirects=False)
+        check("demo: toggle -> 303", r.status_code == 303)
+        r = httpx.get(WEB + "/health", timeout=5)
+        check("demo: /health returns 503 while toggled down", r.status_code == 503)
+        r = httpx.post(WEB + "/demo/toggle", timeout=5, follow_redirects=False)
+        check("demo: toggle back -> 303", r.status_code == 303)
+
+        r = httpx.post(WEB + "/demo/setup", timeout=10, follow_redirects=False)
+        check("demo: one-click setup -> 303", r.status_code == 303, r.text[:150])
+        time.sleep(1.0)  # let at least one released probe cycle run
+        wait_probe_state("demo.svc.test.", "127.0.0.1", "healthy")
+        rc, ips, _, _ = a_answers("demo.svc.test.")
+        check("demo: healthy example target resolves",
+              rc == "NOERROR" and ips == ["127.0.0.1"], f"{rc} {ips}")
+        httpx.post(WEB + "/demo/toggle", timeout=5)
+        wait_probe_state("demo.svc.test.", "127.0.0.1", "unhealthy")
+        rc, ips, _, _ = a_answers("demo.svc.test.")
+        check("demo: toggled-down example target -> SERVFAIL no A",
+              rc == "SERVFAIL" and ips == [], f"{rc} {ips}")
+        httpx.post(WEB + "/demo/toggle", timeout=5)
+        wait_probe_state("demo.svc.test.", "127.0.0.1", "healthy")
+
+        # H9. restart: probe config survives but health must be re-confirmed
+        demo_ver = httpx.get(WEB + "/api/current", timeout=5).json()["version"]
+    finally:
+        stop_app(proc)
+
+    proc = start_app(db)
+    try:
+        # immediately after restart nothing is confirmed: probed name -> SERVFAIL
+        rc, ips, _, _ = a_answers("demo.svc.test.")
+        check("restart: health state not reused, starts unconfirmed",
+              rc == "SERVFAIL" and ips == [], f"{rc} {ips}")
+        # unprobed name is unaffected right after restart
+        rc, ips, _, _ = a_answers("plain.svc.test.")
+        check("restart: unconfigured name still served",
+              rc == "NOERROR" and ips == ["10.1.1.1"], f"{rc} {ips}")
+        # probe configuration persisted
+        rows = httpx.get(WEB + "/api/probes", timeout=5).json()["probes"]
+        demo_cfg = [r for r in rows if r["name"] == "demo.svc.test."]
+        check("restart: probe config persisted",
+              len(demo_cfg) == 1 and demo_cfg[0]["port"] == web_port, str(demo_cfg))
+        wait_probe_state("demo.svc.test.", "127.0.0.1", "healthy")
+        rc, ips, _, _ = a_answers("demo.svc.test.")
+        check("restart: re-confirmed health serves address again",
+              rc == "NOERROR" and ips == ["127.0.0.1"], f"{rc} {ips}")
+        check("restart: demo version still current",
+              httpx.get(WEB + "/api/current", timeout=5).json()["version"] == demo_ver)
+    finally:
+        stop_app(proc)
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="zonedns-e2e-")
     db = os.path.join(tmp, "zone.db")
@@ -326,6 +590,8 @@ def main():
         check("e2e: UI renders after restart", r.status_code == 200 and "当前版本" in r.text)
     finally:
         stop_app(proc)
+
+    test_health_probes(db)
 
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:

@@ -231,11 +231,18 @@ class SnapshotHolder:
             self._snap = snap
 
 
-def resolve(snapshot, qname, qtype):
+def resolve(snapshot, qname, qtype, health_fn=None):
     """Resolve qname/qtype against one snapshot.
 
     Returns (rcode, answers) where answers is a list of
     (name, rtype, value, ttl). qtype is a mnemonic: A, CNAME, ANY, ...
+
+    health_fn(name, ip), when given, returns None for addresses without a
+    probe (served as before), True once health is probe-confirmed, and False
+    while unconfirmed/unhealthy. Filtering applies to the terminal A node of
+    every chain, so names reached through CNAMEs are filtered too. If every
+    address of a probed name is unavailable, the CNAME chain (if any) is
+    returned but with no address section and rcode SERVFAIL.
     """
     qname = qname.lower()
     if qname != ZONE and not qname.endswith("." + ZONE):
@@ -264,6 +271,16 @@ def resolve(snapshot, qname, qtype):
             continue
         if rec["A"]:
             if qtype in ("A", "ANY"):
-                answers.extend((node, "A", ip, rec["ttl"]) for ip in rec["A"])
+                if health_fn is not None:
+                    status = [health_fn(node, ip) for ip in rec["A"]]
+                    probed = [s for s in status if s is not None]
+                    healthy = [ip for ip, s in zip(rec["A"], status) if s is not False]
+                    if probed and not healthy:
+                        # all probe-managed addresses confirmed/unconfirmed down:
+                        # no address section, SERVFAIL; CNAME chain stays in answers
+                        return "SERVFAIL", answers
+                else:
+                    healthy = list(rec["A"])
+                answers.extend((node, "A", ip, rec["ttl"]) for ip in healthy)
             return "NOERROR", answers
         return "NOERROR", answers  # pragma: no cover

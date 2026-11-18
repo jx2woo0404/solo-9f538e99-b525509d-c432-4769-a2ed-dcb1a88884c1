@@ -12,8 +12,9 @@ from .zone import resolve
 
 
 class ZoneResolver(BaseResolver):
-    def __init__(self, get_snapshot):
+    def __init__(self, get_snapshot, health_fn=None):
         self._get_snapshot = get_snapshot
+        self._health_fn = health_fn
 
     def resolve(self, request, handler):
         reply = request.reply()
@@ -28,7 +29,9 @@ class ZoneResolver(BaseResolver):
             reply.header.rcode = RCODE.SERVFAIL  # nothing published yet
             return reply
 
-        rcode, answers = resolve(snapshot, qname, qtype)
+        # health filtering is a non-blocking in-memory read; probes run on
+        # background threads and never delay this UDP answer
+        rcode, answers = resolve(snapshot, qname, qtype, self._health_fn)
         reply.header.rcode = getattr(RCODE, rcode)
         if rcode in ("NOERROR", "NXDOMAIN"):
             reply.header.aa = 1
@@ -40,7 +43,10 @@ class ZoneResolver(BaseResolver):
         return reply
 
 
-def start_dns_server(get_snapshot, host, port):
-    server = DNSServer(ZoneResolver(get_snapshot), port=port, address=host, tcp=False)
+def start_dns_server(get_snapshot, host, port, health_fn=None):
+    server = DNSServer(
+        ZoneResolver(get_snapshot, health_fn=health_fn),
+        port=port, address=host, tcp=False,
+    )
     server.start_thread()  # dnslib marks the thread as daemon
     return server
